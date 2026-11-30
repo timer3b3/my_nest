@@ -273,7 +273,9 @@ def eigh(aop, x0, precond, tol_residual=1e-5, lindep=1e-12, nroots=1,
 
         xs = v.T.dot(xs)
         ax = v.T.dot(ax)
-        if len(xs) * 2 > max_space:
+        # When the full problem fits, keep independent Ritz vectors. Early
+        # restarts can discard the last search direction in a small sector.
+        if max_space < x0_size and len(xs) * 2 > max_space:
             row0 = max(nroots, max_space-space_inc)
             xs = xs[:row0]
             ax = ax[:row0]

@@ -32,9 +32,10 @@ def _normalized_amplitude(xy):
     return vector / np.linalg.norm(vector)
 
 
-def _aligned_amplitudes(reference, displaced):
+def _aligned_amplitudes(reference, displaced, overlap=None):
     """Express displaced amplitudes in the reference's C/O/V orbital frames."""
-    overlap = gto.intor_cross("int1e_ovlp", reference.mol, displaced.mol)
+    if overlap is None:
+        overlap = gto.intor_cross("int1e_ovlp", reference.mol, displaced.mol)
     rotations = []
     for ref_idx, new_idx in zip(_orbital_indices(reference), _orbital_indices(displaced)):
         ref_mo = reference._scf.mo_coeff[:, ref_idx]

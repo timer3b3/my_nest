@@ -16,5 +16,8 @@
 """Noncollinear tensor TDA methods."""
 
 from nest.nttda.nttda import NTTDA
+from nest.nttda.pbc import PBCNTTDA
+from nest.nttda.kpbc import KPBCNTTDA
+from nest.nttda.wannier import WannierNTTDA
 
-__all__ = ["NTTDA"]
+__all__ = ["NTTDA", "PBCNTTDA", "KPBCNTTDA", "WannierNTTDA"]

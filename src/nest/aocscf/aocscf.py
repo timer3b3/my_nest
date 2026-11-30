@@ -190,6 +190,10 @@ class SymAdaptedAverageOccupationROKS(dft.rks_symm.SymAdaptedROKS):
 
 def average_occ(mf):
     """Replace the ROKS reference while retaining its X2C/DF/SCF wrappers."""
+    from . import pbc
+
+    if pbc.is_periodic_roks(mf):
+        return pbc.average_occ(mf)
     if isinstance(mf, (AverageOccupationROKS, SymAdaptedAverageOccupationROKS)):
         return mf
     if isinstance(mf, dft.rks_symm.SymAdaptedROKS):

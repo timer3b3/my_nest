@@ -66,9 +66,6 @@ def get_ab(mf, deltaS=-1, nobeta=False, frozen=None):
     mo = mf.mo_coeff[:, order]
     assert mo.dtype == np.double
     nmo = nc + no + nv
-    c, o, v = slice(0, nc), slice(nc, nc + no), slice(nc + no, nmo)
-    ic, io, iv = np.eye(nc), np.eye(no), np.eye(nv)
-
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 2, raise_error=True)
     xctype = ni._xc_type(mf.xc)
@@ -125,6 +122,7 @@ def get_ab(mf, deltaS=-1, nobeta=False, frozen=None):
                 kref += lib.einsum('xgpq,xgrs->pqrs', pair, weighted_pair)
 
     # Reconstructed Fz and spin-averaged F0, both in the (C, O, V) MO basis.
+    o = slice(nc, nc + no)
     fz = .5 * lib.einsum('pquu->pq', kref[:, :, o, o])
     if nobeta:
         dma, dmb = mf.make_rdm1()
@@ -133,6 +131,16 @@ def get_ab(mf, deltaS=-1, nobeta=False, frozen=None):
     else:
         fock = mf.get_fock()
     f0 = mo.T @ (.5 * (fock.focka + fock.fockb)) @ mo
+    return _assemble_a(deltaS, nc, no, nv, f0, fz, kref)
+
+
+def _assemble_a(deltaS, nc, no, nv, f0, fz, kref):
+    """Assemble the Hermitian spin-tensor blocks in closed/open/virtual order."""
+    nmo = nc + no + nv
+    s = no * 0.5
+    c, o, v = slice(0, nc), slice(nc, nc + no), slice(nc + no, nmo)
+    ic, io, iv = np.eye(nc), np.eye(no), np.eye(nv)
+
     fp, fm = f0 + fz, f0 - fz
 
     if deltaS == 1:
@@ -198,22 +206,22 @@ def get_ab(mf, deltaS=-1, nobeta=False, frozen=None):
 
         # Native [[CO, CV], [OO, OV]] layout; transpose the reverse blocks.
         nocc, nvir = nc + no, no + nv
-        a = np.empty((nocc, nvir, nocc, nvir))
+        a = np.empty((nocc, nvir, nocc, nvir), dtype=kref.dtype)
         a[:nc, :no, :nc, :no] = a_coco
-        a[:nc, :no, :nc, no:] = a_cvco.transpose(2, 3, 0, 1)
-        a[:nc, :no, nc:, :no] = a_ooco.transpose(2, 3, 0, 1)
+        a[:nc, :no, :nc, no:] = a_cvco.conj().transpose(2, 3, 0, 1)
+        a[:nc, :no, nc:, :no] = a_ooco.conj().transpose(2, 3, 0, 1)
         a[:nc, :no, nc:, no:] = a_coov
         a[:nc, no:, :nc, :no] = a_cvco
         a[:nc, no:, :nc, no:] = a_cvcv
-        a[:nc, no:, nc:, :no] = a_oocv.transpose(2, 3, 0, 1)
+        a[:nc, no:, nc:, :no] = a_oocv.conj().transpose(2, 3, 0, 1)
         a[:nc, no:, nc:, no:] = a_cvov
         a[nc:, :no, :nc, :no] = a_ooco
         a[nc:, :no, :nc, no:] = a_oocv
         a[nc:, :no, nc:, :no] = a_oooo
         a[nc:, :no, nc:, no:] = a_ooov
-        a[nc:, no:, :nc, :no] = a_coov.transpose(2, 3, 0, 1)
-        a[nc:, no:, :nc, no:] = a_cvov.transpose(2, 3, 0, 1)
-        a[nc:, no:, nc:, :no] = a_ooov.transpose(2, 3, 0, 1)
+        a[nc:, no:, :nc, :no] = a_coov.conj().transpose(2, 3, 0, 1)
+        a[nc:, no:, :nc, no:] = a_cvov.conj().transpose(2, 3, 0, 1)
+        a[nc:, no:, nc:, :no] = a_ooov.conj().transpose(2, 3, 0, 1)
         a[nc:, no:, nc:, no:] = a_ovov
         return a.reshape(nocc * nvir, nocc * nvir)
 
@@ -283,9 +291,9 @@ def get_ab(mf, deltaS=-1, nobeta=False, frozen=None):
     a_cv0co = a_cv0co.reshape(ncv, nco)
     a_cv0ov = a_cv0ov.reshape(ncv, nov)
     return np.block([
-        [a_coco,   a_cvco.T, a_ooco.T,         a_coov,   a_cv0co.T],
-        [a_cvco,   a_cvcv,   a_oocv.T,         a_cvov,   a_cv0cv.T],
+        [a_coco,   a_cvco.conj().T, a_ooco.conj().T,         a_coov,   a_cv0co.conj().T],
+        [a_cvco,   a_cvcv,   a_oocv.conj().T,         a_cvov,   a_cv0cv.conj().T],
         [a_ooco,   a_oocv,   np.zeros((1, 1)), a_ooov,   a_oocv0],
-        [a_coov.T, a_cvov.T, a_ooov.T,         a_ovov,   a_cv0ov.T],
-        [a_cv0co,  a_cv0cv,  a_oocv0.T,        a_cv0ov,  a_cv0cv0],
+        [a_coov.conj().T, a_cvov.conj().T, a_ooov.conj().T,         a_ovov,   a_cv0ov.conj().T],
+        [a_cv0co,  a_cv0cv,  a_oocv0.conj().T,        a_cv0ov,  a_cv0cv0],
     ])

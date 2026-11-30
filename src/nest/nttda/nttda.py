@@ -23,6 +23,7 @@ from pyscf import lib
 from pyscf import dft
 from pyscf.lib import logger
 from pyscf.scf import hf_symm
+from pyscf.pbc.lib.kpts_helper import is_zero
 from pyscf.tdscf.uhf import TDBase
 from pyscf.dft.gen_grid import NBINS
 from pyscf import __config__
@@ -38,7 +39,7 @@ MO_GRID_FXC1 = True
 def _fxc1_gga_mo_wv(fxc, t, i):
     nvec = t.shape[0]
     ngrids = t.shape[-1]
-    wv = np.empty((nvec, 4, ngrids))
+    wv = np.empty((nvec, 4, ngrids), dtype=t.dtype)
     t00 = t[:, 0, 0]
     if i == 0:
         wv[:, 0] = lib.einsum('ijg,xijg->xg', fxc[:4, :4], t)
@@ -53,7 +54,7 @@ def _fxc1_gga_mo_wv(fxc, t, i):
 def _fxc1_mgga_mo_wv(fxc, t, i):
     nvec = t.shape[0]
     ngrids = t.shape[-1]
-    wv = np.empty((nvec, 4, ngrids))
+    wv = np.empty((nvec, 4, ngrids), dtype=t.dtype)
     t00 = t[:, 0, 0]
     if i == 0:
         wv[:, 0] = lib.einsum('ijg,xijg->xg', fxc[:4, :4], t)
@@ -73,7 +74,7 @@ def _fxc1_mgga_mo_wv(fxc, t, i):
     return wv
 
 def _fxc1_mo_make_t(x, left_mo, right_mo):
-    '''Build T[x,i,j,g] = L[j,g,a] X[x,a,b] R[i,g,b].
+    '''Build T[x,i,j,g] = conj(L[j,g,a]) X[x,a,b] R[i,g,b].
 
     ``left_mo`` and ``right_mo`` contain AO values and first derivatives
     projected to the two MO spaces.  The transpose of X lets the inner dot use
@@ -81,7 +82,8 @@ def _fxc1_mo_make_t(x, left_mo, right_mo):
     '''
     nvec = x.shape[0]
     ngrids = left_mo.shape[1]
-    t = np.empty((nvec, 4, 4, ngrids))
+    left_mo = left_mo.conj()
+    t = np.empty((nvec, 4, 4, ngrids), dtype=np.result_type(x, left_mo, right_mo))
     for num in range(nvec):
         xt = np.asarray(x[num].T, order='C')
         for i in range(4):
@@ -91,19 +93,19 @@ def _fxc1_mo_make_t(x, left_mo, right_mo):
     return t
 
 def _fxc1_mo_accumulate(out, left_mo, right_mo, wv, coef):
-    '''Accumulate coef * L[j].T @ diag(wv[x,i,j]) @ R[i] to a MO block.'''
+    '''Accumulate coef * L[j].T @ diag(wv[x,i,j]) @ conj(R[i]) to a MO block.'''
     if coef == 0:
         return
     nvec = out.shape[0]
-    for num in range(nvec):
-        for i in range(4):
-            ri = right_mo[i]
+    for i in range(4):
+        ri = right_mo[i].conj()
+        for num in range(nvec):
             for j in range(4):
                 weighted_left = left_mo[j] * wv[num, i, j, :, None]
                 out[num] += coef * lib.dot(weighted_left.T, ri)
 
 def _nr_rks_fxc1_mo(ni, mol, grids, mo_blocks, in_blocks, out_blocks,
-                    terms, fxc, xctype, max_memory=2000):
+                    terms, fxc, xctype, max_memory=2000, kpt=None):
     '''Contract the fxc1 kernel directly in selected MO spaces.
 
     ``in_blocks`` maps an input name to (X, left_mo_key, right_mo_key).
@@ -121,9 +123,10 @@ def _nr_rks_fxc1_mo(ni, mol, grids, mo_blocks, in_blocks, out_blocks,
 
     nao = mol.nao_nr()
     nvec = next(iter(in_blocks.values()))[0].shape[0]
+    dtype = np.result_type(*(x for x, _, _ in in_blocks.values()), *mo_blocks.values())
     out = {
         name: np.zeros((nvec, mo_blocks[left_key].shape[1],
-                        mo_blocks[right_key].shape[1]))
+                        mo_blocks[right_key].shape[1]), dtype=dtype)
         for name, (left_key, right_key) in out_blocks.items()
     }
     needed_mos = set()
@@ -139,7 +142,10 @@ def _nr_rks_fxc1_mo(ni, mol, grids, mo_blocks, in_blocks, out_blocks,
         terms_by_input.setdefault(in_name, []).append((out_name, coef))
 
     p1 = 0
-    for ao, mask, weight, coords in ni.block_loop(mol, grids, nao, 1, max_memory=max_memory):
+    kpt_args = {} if kpt is None else {'kpt': kpt}
+    for block in ni.block_loop(mol, grids, nao, 1, max_memory=max_memory, **kpt_args):
+        # Single-k PBC also supplies a second AO array before mask/weight/coords.
+        ao, weight = block[0], block[-2]
         p0, p1 = p1, p1 + weight.size
         ngrids = weight.size
         _fxc = fxc[:, :, p0:p1] * weight
@@ -147,20 +153,24 @@ def _nr_rks_fxc1_mo(ni, mol, grids, mo_blocks, in_blocks, out_blocks,
         mo_cache = {}
         for key in needed_mos:
             coeff = mo_blocks[key]
-            mo = np.empty((4, ngrids, coeff.shape[1]))
+            if coeff.shape[1] == 0:
+                continue
+            mo = np.empty((4, ngrids, coeff.shape[1]), dtype=np.result_type(ao, coeff))
             for i in range(4):
                 mo[i] = lib.dot(ao[i], coeff)
             mo_cache[key] = mo
 
         for in_name, (x, left_key, right_key) in in_blocks.items():
             input_terms = terms_by_input.get(in_name)
-            if not input_terms:
+            if not input_terms or x.size == 0:
                 continue
             t = _fxc1_mo_make_t(x, mo_cache[left_key], mo_cache[right_key])
-            wv = np.empty((nvec, 4, 4, ngrids))
+            wv = np.empty((nvec, 4, 4, ngrids), dtype=t.dtype)
             for i in range(4):
                 wv[:, i] = fill_wv(_fxc, t, i)
             for out_name, coef in input_terms:
+                if out[out_name].size == 0:
+                    continue
                 out_left_key, out_right_key = out_blocks[out_name]
                 _fxc1_mo_accumulate(out[out_name], mo_cache[out_left_key],
                                     mo_cache[out_right_key], wv, coef)
@@ -283,6 +293,65 @@ def nr_rks_fxc1_mgga(ni, mol, grids, xc_code, dms, fxc, max_memory=2000):
     return vmat
 
 
+def _exchange_terms(mf):
+    """Weighted (coefficient, omega) terms matching the reference exchange."""
+    ni = mf._numint
+    if not ni.libxc.is_hybrid_xc(mf.xc):
+        return ()
+    omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mf.mol.spin)
+    if omega == 0:
+        return ((hyb, None),)
+    if (hasattr(mf, 'kpts') or hasattr(mf, 'kpt')) and alpha == 0:
+        # Periodic RKS uses directly fitted SR integrals for HSE.
+        return ((hyb, -omega),)
+    if hyb == 0:
+        return ((alpha, omega),)
+    return ((hyb, None), (alpha - hyb, omega))
+
+
+def _weighted_jk(mf, get_j_or_k, dm, hermi, terms):
+    def apply(density):
+        return sum(weight * get_j_or_k(mf.mol, density, hermi, omega=omega)
+                   for weight, omega in terms)
+
+    if hermi == 0 and np.iscomplexobj(dm) and hasattr(mf, 'kpt') and is_zero(mf.kpt):
+        # Gamma AO integrals are real. AFTDF J drops the imaginary part of a
+        # general probe here, and MDF can mix real and complex buffers.
+        return apply(dm.real) + 1j * apply(dm.imag)
+    return apply(dm)
+
+
+def _cache_spin_kernel(mf, mo_coeff, mo_occ):
+    kpt_args = {'kpt': mf.kpt} if hasattr(mf, 'kpt') else {}
+    f = mf._numint.cache_xc_kernel(mf.mol, mf.grids, mf.xc, mo_coeff, mo_occ, 1, **kpt_args)[2]
+    return .5 * (f[0, :, 0] - f[0, :, 1] - f[1, :, 0] + f[1, :, 1])
+
+
+def _apply_fxc(mf, dm, hermi, fxc, max_memory):
+    kpt_args = {'kpts': mf.kpt} if hasattr(mf, 'kpt') else {}
+    return mf._numint.nr_rks_fxc(mf.mol, mf.grids, mf.xc, None, dm, hermi=hermi,
+                                 fxc=fxc, max_memory=max_memory, **kpt_args)
+
+
+def _scalar_fock(td):
+    mf = td._scf
+    dm = mf.make_rdm1()
+    if td.nobeta:
+        avg = .5 * (dm[0] + dm[1])
+        dm = np.array([avg, avg])
+    # Periodic ROKS needs the explicit tagged density to assign spin occupations.
+    fock = mf.get_fock(dm=dm)
+    return .5 * (fock.focka + fock.fockb)
+
+
+def _zeet_fockz(mf, orbos, fxc, terms, max_memory):
+    dmoo = orbos @ orbos.conj().T
+    delta = (np.zeros_like(dmoo) if fxc is None else _apply_fxc(mf, dmoo, 1, fxc, max_memory))
+    if terms:
+        delta = delta - _weighted_jk(mf, mf.get_k, dmoo, 1, terms)
+    return .5 * delta
+
+
 def gen_rohf_response_sfu(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=None, log=None):
     '''
     response function for Sf=Si+1 with K^SF_0 = kernel
@@ -298,12 +367,11 @@ def gen_rohf_response_sfu(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
 
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 2, raise_error=True)
-    omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
-    hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+    terms = _exchange_terms(mf)
     xctype = ni._xc_type(mf.xc)
+    fxc_ref = None
     if xctype != 'HF':
-        fxc_d0 = ni.cache_xc_kernel(mol, mf.grids, mf.xc, mo_coeff, mo_occ, 1)[2]
-        fxc_ref = 0.5 * (fxc_d0[0, :, 0] - fxc_d0[0, :, 1] - fxc_d0[1, :, 0] + fxc_d0[1, :, 1])
+        fxc_ref = _cache_spin_kernel(mf, mo_coeff, mo_occ)
 
     if max_memory is None:
         mem_now = lib.current_memory()[0]
@@ -315,32 +383,19 @@ def gen_rohf_response_sfu(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
     def vind(dms_cv):
         if xctype != 'HF':
             time_xc = (logger.process_clock(), logger.perf_counter())
-            v1ao_cv = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dms_cv, 0, hermi,
-                                    None, None, fxc_ref, max_memory=max_memory)
+            v1ao_cv = _apply_fxc(mf, dms_cv, hermi, fxc_ref, max_memory)
             time_xc = log.timer('NTTDA response_sfu kernel xc response_cv', *time_xc)
         else:
             v1ao_cv = np.zeros_like(dms_cv)
 
-        if hybrid:
+        if terms:
             time_jk = (logger.process_clock(), logger.perf_counter())
-            vk = mf.get_k(mol, dms_cv, hermi) * hyb
-            if omega != 0:
-                vk += mf.get_k(mol, dms_cv, hermi, omega=omega) * (alpha - hyb)
-            v1ao_cv -= vk
+            v1ao_cv -= _weighted_jk(mf, mf.get_k, dms_cv, hermi, terms)
             log.timer('NTTDA response_sfu kernel get_k total', *time_jk)
         return v1ao_cv
 
     orbos = mo_coeff[:, np.where(mo_occ == 1)[0]]
-    dmoo = orbos @ orbos.T
-    if xctype != 'HF':
-        delta = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dmoo, 0, 1, None, None, fxc_ref, max_memory=max_memory)
-    else:
-        delta = np.zeros_like(dmoo)
-    if hybrid:
-        delta -= mf.get_k(mol, dmoo, 1) * hyb
-        if omega != 0:
-            delta -= mf.get_k(mol, dmoo, 1, omega=omega) * (alpha - hyb)
-    return vind, 0.5 * delta
+    return vind, _zeet_fockz(mf, orbos, fxc_ref, terms, max_memory)
 
 def gen_rohf_response_sc(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=None,
                          log=None, fxc_ref=None, skip_xc_vref1=False):
@@ -360,12 +415,10 @@ def gen_rohf_response_sc(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=Non
 
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 2, raise_error=True)
-    omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
-    hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+    terms = _exchange_terms(mf)
     xctype = ni._xc_type(mf.xc)
     if xctype != 'HF' and fxc_ref is None:
-        fxc_d0 = ni.cache_xc_kernel(mol, mf.grids, mf.xc, mo_coeff, mo_occ, 1)[2]
-        fxc_ref = 0.5 * (fxc_d0[0, :, 0] - fxc_d0[0, :, 1] - fxc_d0[1, :, 0] + fxc_d0[1, :, 1])
+        fxc_ref = _cache_spin_kernel(mf, mo_coeff, mo_occ)
 
     if max_memory is None:
         mem_now = lib.current_memory()[0]
@@ -393,14 +446,12 @@ def gen_rohf_response_sc(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=Non
         # kernel part
         if xctype != 'HF':
             time_xc = (logger.process_clock(), logger.perf_counter())
-            vref0 = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dms0, 0, hermi,
-                                  None, None, fxc_ref, max_memory=max_memory)
+            vref0 = _apply_fxc(mf, dms0, hermi, fxc_ref, max_memory)
             time_xc = log.timer('NTTDA response_sc kernel vref0', *time_xc)
             if skip_xc_vref1 and xctype in ('GGA', 'MGGA'):
                 vref1 = np.zeros_like(dms1)
             elif xctype == 'LDA':
-                vref1 = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dms1, 0, hermi,
-                                      None, None, fxc_ref, max_memory=max_memory)
+                vref1 = _apply_fxc(mf, dms1, hermi, fxc_ref, max_memory)
             elif xctype =='GGA':
                 vref1 = nr_rks_fxc1_gga(ni, mol, mf.grids, mf.xc, dms1, fxc_ref, max_memory=max_memory)
             elif xctype == 'MGGA':
@@ -410,15 +461,10 @@ def gen_rohf_response_sc(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=Non
             vref0 = np.zeros_like(dms0)
             vref1 = np.zeros_like(dms1)
 
-        if hybrid:
+        if terms:
             time_jk = (logger.process_clock(), logger.perf_counter())
-            vk = mf.get_k(mol, dms0, hermi) * hyb
-            vj = mf.get_j(mol, dms1, hermi) * hyb
-            if omega != 0:
-                vk += mf.get_k(mol, dms0, hermi, omega=omega) * (alpha - hyb)
-                vj += mf.get_j(mol, dms1, hermi, omega=omega) * (alpha - hyb)
-            vref0 -= vk
-            vref1 -= vj
+            vref0 -= _weighted_jk(mf, mf.get_k, dms0, hermi, terms)
+            vref1 -= _weighted_jk(mf, mf.get_j, dms1, hermi, terms)
             log.timer('NTTDA response_sc kernel get_j/get_k total', *time_jk)
 
         vref0_co = vref0[:idx1]
@@ -440,16 +486,7 @@ def gen_rohf_response_sc(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=Non
         return v1ao_co, v1ao_cv, v1ao_ov, v1ao_cv0
 
     orbos = mo_coeff[:, np.where(mo_occ == 1)[0]]
-    dmoo = orbos @ orbos.T
-    if xctype != 'HF':
-        delta = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dmoo, 0, 1, None, None, fxc_ref, max_memory=max_memory)
-    else:
-        delta = np.zeros_like(dmoo)
-    if hybrid:
-        delta -= mf.get_k(mol, dmoo, 1) * hyb
-        if omega != 0:
-            delta -= mf.get_k(mol, dmoo, 1, omega=omega) * (alpha - hyb)
-    return vind, 0.5 * delta
+    return vind, _zeet_fockz(mf, orbos, fxc_ref, terms, max_memory)
 
 def gen_rohf_response_sfd(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=None,
                           log=None, fxc_ref=None, skip_xc_vref1=False):
@@ -469,13 +506,11 @@ def gen_rohf_response_sfd(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
 
     ni = mf._numint
     ni.libxc.test_deriv_order(mf.xc, 2, raise_error=True)
-    omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, mol.spin)
-    hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+    terms = _exchange_terms(mf)
     xctype = ni._xc_type(mf.xc)
 
     if xctype != 'HF' and fxc_ref is None:
-        fxc_d0 = ni.cache_xc_kernel(mol, mf.grids, mf.xc, mo_coeff, mo_occ, 1)[2]
-        fxc_ref = 0.5 * (fxc_d0[0, :, 0] - fxc_d0[0, :, 1] - fxc_d0[1, :, 0] + fxc_d0[1, :, 1])
+        fxc_ref = _cache_spin_kernel(mf, mo_coeff, mo_occ)
 
     if max_memory is None:
         mem_now = lib.current_memory()[0]
@@ -502,14 +537,12 @@ def gen_rohf_response_sfd(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
 
         if xctype != 'HF':
             time_xc = (logger.process_clock(), logger.perf_counter())
-            vref0 = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dms0, 0, hermi,
-                                  None, None, fxc_ref, max_memory=max_memory)
+            vref0 = _apply_fxc(mf, dms0, hermi, fxc_ref, max_memory)
             time_xc = log.timer('NTTDA response_sf vref0', *time_xc)
             if skip_xc_vref1 and xctype in ('GGA', 'MGGA'):
                 vref1 = np.zeros_like(dms1)
             elif xctype == 'LDA':
-                vref1 = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dms1, 0, hermi,
-                                      None, None, fxc_ref, max_memory=max_memory)
+                vref1 = _apply_fxc(mf, dms1, hermi, fxc_ref, max_memory)
             elif xctype =='GGA':
                 vref1 = nr_rks_fxc1_gga(ni, mol, mf.grids, mf.xc, dms1, fxc_ref, max_memory=max_memory)
             elif xctype == 'MGGA':
@@ -520,15 +553,10 @@ def gen_rohf_response_sfd(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
             vref1 = np.zeros_like(dms1)
 
         # HF part
-        if hybrid:
+        if terms:
             time_jk = (logger.process_clock(), logger.perf_counter())
-            vk = mf.get_k(mol, dms0, hermi) * hyb
-            vj = mf.get_j(mol, dms1, hermi) * hyb
-            if omega != 0:
-                vk += mf.get_k(mol, dms0, hermi, omega=omega) * (alpha - hyb)
-                vj += mf.get_j(mol, dms1, hermi, omega=omega) * (alpha - hyb)
-            vref0 -= vk
-            vref1 -= vj
+            vref0 -= _weighted_jk(mf, mf.get_k, dms0, hermi, terms)
+            vref1 -= _weighted_jk(mf, mf.get_j, dms1, hermi, terms)
             log.timer('NTTDA response_sf get_j/get_k total', *time_jk)
         vref0_co = vref0[:idx1]
         vref0_cv = vref0[idx1:idx2]
@@ -549,22 +577,13 @@ def gen_rohf_response_sfd(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
         return v1ao_co, v1ao_cv, v1ao_oo, v1ao_ov
 
     orbos = mo_coeff[:, np.where(mo_occ == 1)[0]]
-    dmoo = orbos @ orbos.T
-    if xctype != 'HF':
-        delta = ni.nr_rks_fxc(mol, mf.grids, mf.xc, None, dmoo, 0, 1, None, None, fxc_ref, max_memory=max_memory)
-    else:
-        delta = np.zeros_like(dmoo)
-    if hybrid:
-        delta -= mf.get_k(mol, dmoo, 1) * hyb
-        if omega != 0:
-            delta -= mf.get_k(mol, dmoo, 1, omega=omega) * (alpha - hyb)
-    return vind, 0.5 * delta
+    return vind, _zeet_fockz(mf, orbos, fxc_ref, terms, max_memory)
 
 
 def gen_vind_sfu(td):
     mf = td._scf
     mo_coeff = mf.mo_coeff
-    assert mo_coeff[0].dtype == np.double
+    assert mo_coeff.dtype == np.double or hasattr(mf, 'kpt')
     mo_occ = mf.mo_occ
 
     csidx, _, vsidx = _orbital_indices(td)
@@ -577,18 +596,12 @@ def gen_vind_sfu(td):
     vresp, fockz = gen_rohf_response_sfu(mf, mo_coeff=mo_coeff, mo_occ=mo_occ, hermi=0,
                                          max_memory=td.max_memory, log=log)
 
-    if td.nobeta:
-        dma, dmb = mf.make_rdm1()
-        dm0 = 0.5 * (dma + dmb)
-        fock = mf.get_fock(dm=np.array([dm0, dm0]))
-    else:
-        fock = mf.get_fock()
-    fock0 = 0.5 * (fock.focka + fock.fockb)
+    fock0 = _scalar_fock(td)
     focka = fock0 + fockz
     fockb = fock0 - fockz
 
-    fock_v = orbvs.T @ focka @ orbvs
-    fock_c = orbcs.T @ fockb @ orbcs
+    fock_v = orbvs.conj().T @ focka @ orbvs
+    fock_c = orbcs.conj().T @ fockb @ orbcs
     hdiag = (fock_v.diagonal()[None, :] - fock_c.diagonal()[:, None]).ravel()
 
     def vind(zs):
@@ -610,12 +623,12 @@ def gen_vind_sfu(td):
         time1 = log.timer('NTTDA gen_vind_sfu pack result', *time1)
         log.timer('NTTDA gen_vind_sfu total', *time0)
         return v1mo
-    return vind, hdiag
+    return vind, hdiag.real
 
-def gen_vind_sc(td):
+def gen_vind_sc(td, *, mo_grid=None):
     mf = td._scf
     mo_coeff = mf.mo_coeff
-    assert mo_coeff[0].dtype == np.double
+    assert mo_coeff.dtype == np.double or hasattr(mf, 'kpt')
     mo_occ = mf.mo_occ
 
     csidx, osidx, vsidx = _orbital_indices(td)
@@ -634,46 +647,37 @@ def gen_vind_sc(td):
 
     log = logger.new_logger(td)
     xctype = mf._numint._xc_type(mf.xc)
-    use_mo_grid_fxc1 = MO_GRID_FXC1 and xctype in ('GGA', 'MGGA')
+    use_mo_grid_fxc1 = (MO_GRID_FXC1 if mo_grid is None else mo_grid) and xctype in ('GGA', 'MGGA')
     fxc_ref = None
     if use_mo_grid_fxc1:
-        fxc_d0 = mf._numint.cache_xc_kernel(mf.mol, mf.grids, mf.xc,
-                                            mo_coeff, mo_occ, 1)[2]
-        fxc_ref = 0.5 * (fxc_d0[0, :, 0] - fxc_d0[0, :, 1] -
-                         fxc_d0[1, :, 0] + fxc_d0[1, :, 1])
+        fxc_ref = _cache_spin_kernel(mf, mo_coeff, mo_occ)
     vresp, fockz = gen_rohf_response_sc(mf, mo_coeff=mo_coeff, mo_occ=mo_occ, hermi=0,
                                         max_memory=td.max_memory, log=log,
                                         fxc_ref=fxc_ref,
                                         skip_xc_vref1=use_mo_grid_fxc1)
 
-    if td.nobeta:
-        dma, dmb = mf.make_rdm1()
-        dm0 = 0.5 * (dma + dmb)
-        fock = mf.get_fock(dm=np.array([dm0, dm0]))
-    else:
-        fock = mf.get_fock()
-    fock0 = 0.5 * (fock.focka + fock.fockb)
+    fock0 = _scalar_fock(td)
     focka = fock0 + fockz
     fockb = fock0 - fockz
 
-    fock_coco1 = orbos.T @ (fock0 - fockz) @ orbos
-    fock_coco2 = orbcs.T @ (fock0 - fockz) @ orbcs
-    fock_cocv = orbos.T @ (fock0 - fockz) @ orbvs
-    fock_cvcv1 = orbvs.T @ (fock0 - fockz / s) @ orbvs
-    fock_cvcv2 = orbcs.T @ (fock0 + fockz / s) @ orbcs
-    fock_cocv0 = orbos.T @ fockb @ orbvs
-    fock_cvov = orbos.T @ (fock0 + fockz) @ orbcs
-    fock_cvcv01 = 0.5 * orbvs.T @ (focka - fockb) @ orbvs
-    fock_cvcv02 = 0.5 * orbcs.T @ (focka - fockb) @ orbcs
-    fock_ovov1 = orbvs.T @ (fock0 + fockz) @ orbvs
-    fock_ovov2 = orbos.T @ (fock0 + fockz) @ orbos
-    fock_ovcv0 = orbcs.T @ focka @ orbos
-    fock_cv0cv01 = 0.5 * orbvs.T @ (focka + fockb) @ orbvs
-    fock_cv0cv02 = 0.5 * orbcs.T @ (focka + fockb) @ orbcs
-    fock_cooo = orbos.T @ (fock0 - fockz) @ orbcs
-    fock_cvoo = orbvs.T @ fockz @ orbcs
-    fock_ovoo = orbvs.T @ (fock0 + fockz) @ orbos
-    fock_cv0oo = 0.5 * orbvs.T @ (focka + fockb) @ orbcs
+    fock_coco1 = orbos.conj().T @ (fock0 - fockz) @ orbos
+    fock_coco2 = orbcs.conj().T @ (fock0 - fockz) @ orbcs
+    fock_cocv = orbos.conj().T @ (fock0 - fockz) @ orbvs
+    fock_cvcv1 = orbvs.conj().T @ (fock0 - fockz / s) @ orbvs
+    fock_cvcv2 = orbcs.conj().T @ (fock0 + fockz / s) @ orbcs
+    fock_cocv0 = orbos.conj().T @ fockb @ orbvs
+    fock_cvov = orbos.conj().T @ (fock0 + fockz) @ orbcs
+    fock_cvcv01 = 0.5 * orbvs.conj().T @ (focka - fockb) @ orbvs
+    fock_cvcv02 = 0.5 * orbcs.conj().T @ (focka - fockb) @ orbcs
+    fock_ovov1 = orbvs.conj().T @ (fock0 + fockz) @ orbvs
+    fock_ovov2 = orbos.conj().T @ (fock0 + fockz) @ orbos
+    fock_ovcv0 = orbcs.conj().T @ focka @ orbos
+    fock_cv0cv01 = 0.5 * orbvs.conj().T @ (focka + fockb) @ orbvs
+    fock_cv0cv02 = 0.5 * orbcs.conj().T @ (focka + fockb) @ orbcs
+    fock_cooo = orbos.conj().T @ (fock0 - fockz) @ orbcs
+    fock_cvoo = orbvs.conj().T @ fockz @ orbcs
+    fock_ovoo = orbvs.conj().T @ (fock0 + fockz) @ orbos
+    fock_cv0oo = 0.5 * orbvs.conj().T @ (focka + fockb) @ orbcs
 
     # diagonal part for preconditioning
     hdiag_co = (fock_coco1.diagonal()[None, :] - fock_coco2.diagonal()[:, None]).ravel()
@@ -729,7 +733,8 @@ def gen_vind_sc(td):
             )
             vref1_mo = _nr_rks_fxc1_mo(
                 mf._numint, mf.mol, mf.grids, mo_blocks, in_blocks,
-                out_blocks, terms, fxc_ref, xctype, max_memory=td.max_memory)
+                out_blocks, terms, fxc_ref, xctype, max_memory=td.max_memory,
+                kpt=getattr(mf, 'kpt', None))
             v1mo_co += vref1_mo['co']
             v1mo_ov += vref1_mo['ov']
             v1mo_cv0 += vref1_mo['cv0']
@@ -741,7 +746,7 @@ def gen_vind_sc(td):
         v1mo_co -= np.einsum('ui,xv->xiu', fock_cooo, zs_oo)
         v1mo_co += lib.einsum('ub,xib->xiu', fock_cocv0, zs_cv0) * np.sqrt(0.5)
 
-        v1mo_cv += lib.einsum('av,xiv->xia', fock_cocv.T, zs_co) * np.sqrt((s + 1) / 2 / s)
+        v1mo_cv += lib.einsum('av,xiv->xia', fock_cocv.conj().T, zs_co) * np.sqrt((s + 1) / 2 / s)
         v1mo_cv += lib.einsum('ab,xib->xia', fock_cvcv1, zs_cv)
         v1mo_cv -= lib.einsum('ji,xja->xia', fock_cvcv2, zs_cv)
         v1mo_cv += np.einsum('ai,xv->xia', fock_cvoo, zs_oo) * np.sqrt(2 * (s + 1) / s)
@@ -749,25 +754,25 @@ def gen_vind_sc(td):
         v1mo_cv -= lib.einsum('ab,xib->xia', fock_cvcv01, zs_cv0) * np.sqrt((s + 1) / s)
         v1mo_cv += lib.einsum('ji,xja->xia', fock_cvcv02, zs_cv0) * np.sqrt((s + 1) / s)
 
-        v1mo_ov -= lib.einsum('ju,xja->xua', fock_cvov.T, zs_cv) * np.sqrt((s + 1) / 2 / s)
+        v1mo_ov -= lib.einsum('ju,xja->xua', fock_cvov.conj().T, zs_cv) * np.sqrt((s + 1) / 2 / s)
         v1mo_ov += np.einsum('au,xv->xua', fock_ovoo, zs_oo)
         v1mo_ov += lib.einsum('ab,xub->xua', fock_ovov1, zs_ov)
         v1mo_ov -= lib.einsum('vu,xva->xua', fock_ovov2, zs_ov)
         v1mo_ov += lib.einsum('ju,xja->xua', fock_ovcv0, zs_cv0) * np.sqrt(0.5)
 
-        v1mo_cv0 += lib.einsum('av,xiv->xia', fock_cocv0.T, zs_co) * np.sqrt(0.5)
+        v1mo_cv0 += lib.einsum('av,xiv->xia', fock_cocv0.conj().T, zs_co) * np.sqrt(0.5)
         v1mo_cv0 -= lib.einsum('ab,xib->xia', fock_cvcv01, zs_cv) * np.sqrt((s + 1) / s)
         v1mo_cv0 += lib.einsum('ji,xja->xia', fock_cvcv02, zs_cv) * np.sqrt((s + 1) / s)
         v1mo_cv0 -= np.einsum('ai,xv->xia', fock_cv0oo, zs_oo) * np.sqrt(2)
-        v1mo_cv0 += lib.einsum('vi,xva->xia', fock_ovcv0.T, zs_ov) * np.sqrt(0.5)
+        v1mo_cv0 += lib.einsum('vi,xva->xia', fock_ovcv0.conj().T, zs_ov) * np.sqrt(0.5)
         v1mo_cv0 += lib.einsum('ab,xib->xia', fock_cv0cv01, zs_cv0)
         v1mo_cv0 -= lib.einsum('ji,xja->xia', fock_cv0cv02, zs_cv0)
 
-        v1mo_oo = np.zeros((len(zs), ))
-        v1mo_oo -= lib.einsum('jv,xjv->x', fock_cooo.T, zs_co)
-        v1mo_oo += lib.einsum('jb,xjb->x', fock_cvoo.T, zs_cv) * np.sqrt(2 * (s + 1) / s)
-        v1mo_oo += lib.einsum('vb,xvb->x', fock_ovoo.T, zs_ov)
-        v1mo_oo -= lib.einsum('jb,xjb->x', fock_cv0oo.T, zs_cv0) * np.sqrt(2)
+        v1mo_oo = np.zeros(len(zs), dtype=v1mo_co.dtype)
+        v1mo_oo -= lib.einsum('jv,xjv->x', fock_cooo.conj().T, zs_co)
+        v1mo_oo += lib.einsum('jb,xjb->x', fock_cvoo.conj().T, zs_cv) * np.sqrt(2 * (s + 1) / s)
+        v1mo_oo += lib.einsum('vb,xvb->x', fock_ovoo.conj().T, zs_ov)
+        v1mo_oo -= lib.einsum('jb,xjb->x', fock_cv0oo.conj().T, zs_cv0) * np.sqrt(2)
         time1 = log.timer('NTTDA gen_vind_sc Fock part', *time1)
 
         v1mo = np.concatenate((v1mo_co.reshape(len(zs), -1),
@@ -779,12 +784,12 @@ def gen_vind_sc(td):
         time1 = log.timer('NTTDA gen_vind_sc pack result', *time1)
         log.timer('NTTDA gen_vind_sc total', *time0)
         return v1mo
-    return vind, hdiag
+    return vind, hdiag.real
 
-def gen_vind_sfd(td):
+def gen_vind_sfd(td, *, mo_grid=None):
     mf = td._scf
     mo_coeff = mf.mo_coeff
-    assert mo_coeff[0].dtype == np.double
+    assert mo_coeff.dtype == np.double or hasattr(mf, 'kpt')
     mo_occ = mf.mo_occ
 
     csidx, osidx, vsidx = _orbital_indices(td)
@@ -808,42 +813,33 @@ def gen_vind_sfd(td):
 
     log = logger.new_logger(td)
     xctype = mf._numint._xc_type(mf.xc)
-    use_mo_grid_fxc1 = MO_GRID_FXC1 and xctype in ('GGA', 'MGGA')
+    use_mo_grid_fxc1 = (MO_GRID_FXC1 if mo_grid is None else mo_grid) and xctype in ('GGA', 'MGGA')
     fxc_ref = None
     if use_mo_grid_fxc1:
-        fxc_d0 = mf._numint.cache_xc_kernel(mf.mol, mf.grids, mf.xc,
-                                            mo_coeff, mo_occ, 1)[2]
-        fxc_ref = 0.5 * (fxc_d0[0, :, 0] - fxc_d0[0, :, 1] -
-                         fxc_d0[1, :, 0] + fxc_d0[1, :, 1])
+        fxc_ref = _cache_spin_kernel(mf, mo_coeff, mo_occ)
     vresp, fockz = gen_rohf_response_sfd(mf, mo_coeff=mo_coeff, mo_occ=mo_occ, hermi=0,
                                          max_memory=td.max_memory, log=log,
                                          fxc_ref=fxc_ref,
                                          skip_xc_vref1=use_mo_grid_fxc1)
 
-    if td.nobeta:
-        dma, dmb = mf.make_rdm1()
-        dm0 = 0.5 * (dma + dmb)
-        fock = mf.get_fock(dm=np.array([dm0, dm0]))
-    else:
-        fock = mf.get_fock()
-    fock0 = 0.5 * (fock.focka + fock.fockb)
+    fock0 = _scalar_fock(td)
 
-    fock_coco0 = orbos.T @ (fock0 - fockz) @ orbos
-    fock_coco1 = orbcs.T @ (fock0 + fockz) @ orbcs
-    fock_coco2 = orbcs.T @ fockz @ orbcs
-    fock_cocv = orbos.T @ (fock0 - fockz) @ orbvs
-    fock_cooo0 = orbos.T @ (fock0 + fockz) @ orbcs
-    fock_cooo1 = orbos.T @ (fock0 - fockz) @ orbcs
-    fock_cvcv0 = orbvs.T @ (fock0 - fockz) @ orbvs
+    fock_coco0 = orbos.conj().T @ (fock0 - fockz) @ orbos
+    fock_coco1 = orbcs.conj().T @ (fock0 + fockz) @ orbcs
+    fock_coco2 = orbcs.conj().T @ fockz @ orbcs
+    fock_cocv = orbos.conj().T @ (fock0 - fockz) @ orbvs
+    fock_cooo0 = orbos.conj().T @ (fock0 + fockz) @ orbcs
+    fock_cooo1 = orbos.conj().T @ (fock0 - fockz) @ orbcs
+    fock_cvcv0 = orbvs.conj().T @ (fock0 - fockz) @ orbvs
     fock_cvcv1 = fock_coco1
-    fock_cvcv2 = orbvs.T @ fockz @ orbvs
+    fock_cvcv2 = orbvs.conj().T @ fockz @ orbvs
     fock_cvcv3 = fock_coco2
-    fock_cvoo = orbvs.T @ fockz @ orbcs
+    fock_cvoo = orbvs.conj().T @ fockz @ orbcs
     fock_cvov = fock_cooo0
     fock_oooo0 = fock_coco0
-    fock_oooo1 = orbos.T @ (fock0 + fockz) @ orbos
+    fock_oooo1 = orbos.conj().T @ (fock0 + fockz) @ orbos
     fock_ooov0 = fock_cocv
-    fock_ooov1 = orbos.T @ (fock0 + fockz) @ orbvs
+    fock_ooov1 = orbos.conj().T @ (fock0 + fockz) @ orbvs
     fock_ovov0 = fock_cvcv0
     fock_ovov1 = fock_oooo1
     fock_ovov2 = fock_cvcv2
@@ -898,7 +894,8 @@ def gen_vind_sfd(td):
             )
             vref1_mo = _nr_rks_fxc1_mo(
                 mf._numint, mf.mol, mf.grids, mo_blocks, in_blocks,
-                out_blocks, terms, fxc_ref, xctype, max_memory=td.max_memory)
+                out_blocks, terms, fxc_ref, xctype, max_memory=td.max_memory,
+                kpt=getattr(mf, 'kpt', None))
             v1mo_co += vref1_mo['co']
             v1mo_ov += vref1_mo['ov']
             time1 = log.timer('NTTDA gen_vind_sfd MO-grid vref1', *time_mo)
@@ -910,7 +907,7 @@ def gen_vind_sfd(td):
         v1mo_co -= lib.einsum('wi,xwu->xiu', fock_cooo0, zs_oo) * np.sqrt(2 * s / (2 * s - 1))
         v1mo_co += lib.einsum('ui,xvv->xiu', fock_cooo1, zs_oo) / np.sqrt(2 * s * (2 * s - 1))
 
-        v1mo_cv += lib.einsum('av,xiv->xia', fock_cocv.T, zs_co) * np.sqrt((2 * s + 1) / 2 / s)
+        v1mo_cv += lib.einsum('av,xiv->xia', fock_cocv.conj().T, zs_co) * np.sqrt((2 * s + 1) / 2 / s)
         v1mo_cv += lib.einsum('ab,xib->xia', fock_cvcv0, zs_cv)
         v1mo_cv -= lib.einsum('ji,xja->xia', fock_cvcv1, zs_cv)
         v1mo_cv -= lib.einsum('ab,xib->xia', fock_cvcv2, zs_cv) / s
@@ -918,13 +915,13 @@ def gen_vind_sfd(td):
         v1mo_cv -= lib.einsum('ai,xvv->xia', fock_cvoo, zs_oo) / s * np.sqrt((2 * s + 1) / (2 * s - 1))
         v1mo_cv -= lib.einsum('vi,xva->xia', fock_cvov, zs_ov) * np.sqrt((2 * s + 1) / 2 / s)
 
-        v1mo_oo -= lib.einsum('ju,xjt->xut', fock_cooo0.T, zs_co) * np.sqrt(2 * s / (2 * s - 1))
+        v1mo_oo -= lib.einsum('ju,xjt->xut', fock_cooo0.conj().T, zs_co) * np.sqrt(2 * s / (2 * s - 1))
         v1mo_oo[:, open_diag[0], open_diag[1]] += (
-            lib.einsum('jv,xjv->x', fock_cooo1.T, zs_co) /
+            lib.einsum('jv,xjv->x', fock_cooo1.conj().T, zs_co) /
             np.sqrt(2 * s * (2 * s - 1))
         )[:, None]
         v1mo_oo[:, open_diag[0], open_diag[1]] -= (
-            lib.einsum('jb,xjb->x', fock_cvoo.T, zs_cv) /
+            lib.einsum('jb,xjb->x', fock_cvoo.conj().T, zs_cv) /
             s * np.sqrt((2 * s + 1) / (2 * s - 1))
         )[:, None]
         v1mo_oo += lib.einsum('tv,xuv->xut', fock_oooo0, zs_oo)
@@ -935,15 +932,15 @@ def gen_vind_sfd(td):
             np.sqrt(2 * s * (2 * s - 1))
         )[:, None]
 
-        v1mo_ov -= lib.einsum('ju,xja->xua', fock_cvov.T, zs_cv) * np.sqrt((2 * s + 1) / 2 / s)
-        v1mo_ov += lib.einsum('av,xuv->xua', fock_ooov0.T, zs_oo) * np.sqrt(2 * s / (2 * s - 1))
-        v1mo_ov -= lib.einsum('au,xvv->xua', fock_ooov1.T, zs_oo) / np.sqrt(2 * s * (2 * s - 1))
+        v1mo_ov -= lib.einsum('ju,xja->xua', fock_cvov.conj().T, zs_cv) * np.sqrt((2 * s + 1) / 2 / s)
+        v1mo_ov += lib.einsum('av,xuv->xua', fock_ooov0.conj().T, zs_oo) * np.sqrt(2 * s / (2 * s - 1))
+        v1mo_ov -= lib.einsum('au,xvv->xua', fock_ooov1.conj().T, zs_oo) / np.sqrt(2 * s * (2 * s - 1))
         v1mo_ov += lib.einsum('ab,xub->xua', fock_ovov0, zs_ov)
         v1mo_ov -= lib.einsum('vu,xva->xua', fock_ovov1, zs_ov)
         v1mo_ov -= lib.einsum('ab,xub->xua', fock_ovov2, zs_ov) * 2 / (2 * s - 1)
         time1 = log.timer('NTTDA gen_vind_sfd Fock part', *time1)
 
-        v1mo = np.zeros_like(zs)
+        v1mo = np.empty(zs.shape, dtype=v1mo_oo.dtype)
         v1mo[:, core_rows, open_cols] = v1mo_co
         v1mo[:, core_rows, virt_cols] = v1mo_cv
         v1mo[:, open_rows, open_cols] = v1mo_oo
@@ -952,7 +949,7 @@ def gen_vind_sfd(td):
         time1 = log.timer('NTTDA gen_vind_sfd pack result', *time1)
         log.timer('NTTDA gen_vind_sfd total', *time0)
         return v1mo.reshape(len(v1mo), -1)
-    return vind, hdiag
+    return vind, hdiag.real
 
 
 class NTTDA(TDBase):
@@ -1017,7 +1014,7 @@ class NTTDA(TDBase):
             nstates = self.nstates
         n_init = min(nstates + 3, hdiag.size)
         idx = np.argsort(hdiag)[:n_init]
-        x0 = np.zeros((n_init, hdiag.size))
+        x0 = np.zeros((n_init, hdiag.size), dtype=self._scf.mo_coeff.dtype)
         x0[np.arange(n_init), idx] = 1.0
         return x0
 
@@ -1153,10 +1150,11 @@ def _unpack_amplitudes(tdobj, state, nc, no, nv):
 
 
 def transition_dm(tdobj, bra, ket):
-    """MO matrix gamma[p,q] = <bra|E_pq|ket>, for distinct orthogonal roots.
+    """MO matrix gamma[p,q] = <bra|E_pq|ket> minus the reference-density term.
 
     Indices here are zero-based. The reference-occupation term vanishes by
-    orthogonality; this is not a diagonal state density matrix.
+    orthogonality for distinct eigenstates. For a normalized diagonal root
+    the result is its difference from the high-spin reference density.
     """
     cs, os, vs = _orbital_indices(tdobj)
     nc, no, nv = len(cs), len(os), len(vs)
@@ -1314,19 +1312,33 @@ def transition_velocity_dipole(tdobj, ref=1, state=None, picture_change=True):
     return _transition_moment(tdobj, ref, state, 'velocity', picture_change)
 
 
-def _transition_moment(tdobj, ref, state, gauge, picture_change):
-    if not 1 <= ref <= len(tdobj.xy):
-        raise ValueError('ref must index a computed root (1-based)')
+def _root_indices(tdobj, state):
+    if tdobj.xy is None or not len(tdobj.xy):
+        raise RuntimeError('Run the NT-TDA kernel before requesting root properties')
+    if state is None:
+        return np.arange(len(tdobj.xy))
+    roots = np.atleast_1d(state)
+    if (roots.ndim != 1 or (roots.size and roots.dtype.kind not in 'iu') or
+            np.any(roots < 1) or np.any(roots > len(tdobj.xy))):
+        raise ValueError('state must index computed roots (1-based integers)')
+    return roots.astype(int) - 1
+
+
+def _transition_targets(tdobj, ref, state):
+    if not isinstance(ref, (int, np.integer)) or isinstance(ref, (bool, np.bool_)):
+        raise ValueError('ref must index a computed root (1-based integer)')
+    _root_indices(tdobj, ref)
+    states = _root_indices(tdobj, state)
     if np.isscalar(state) and state == ref:
         raise ValueError('state must be different from ref')
-    if state is None:
-        states = np.arange(1, len(tdobj.xy) + 1)
-    else:
-        states = np.atleast_1d(state).astype(int)
-    states = states[states != ref] - 1
+    return states[states != ref - 1]
+
+
+def _transition_moment(tdobj, ref, state, gauge, picture_change):
+    states = _transition_targets(tdobj, ref, state)
     mf = tdobj._scf
     coeff = np.asarray(mf.mo_coeff)
-    dip_ao = _dipole_integrals(mf, gauge, picture_change=picture_change)
+    dip_ao = tdobj._dipole_integrals(mf, gauge, picture_change=picture_change)
     dip_mo = lib.einsum('up,xuv,vq->xpq', coeff.conj(), dip_ao, coeff)
     dtype = np.result_type(dip_mo, tdobj.xy[ref - 1][0], *[tdobj.xy[i][0] for i in states])
     pol = np.empty((len(states), 3), dtype=dtype)
@@ -1347,15 +1359,7 @@ def oscillator_strength(tdobj, ref=1, state=None, gauge='length', picture_change
     nonrelativistic operators for a diagnostic comparison.
     Gauge agreement is not guaranteed for the approximate NTTDA states.
     """
-    if not 1 <= ref <= len(tdobj.xy):
-        raise ValueError('ref must index a computed root (1-based)')
-    if np.isscalar(state) and state == ref:
-        raise ValueError('state must be different from ref')
-    if state is None:
-        states = np.arange(1, len(tdobj.xy) + 1)
-    else:
-        states = np.atleast_1d(state).astype(int)
-    states = states[states != ref] - 1
+    states = _transition_targets(tdobj, ref, state)
     de = np.asarray(tdobj.e)[states] - tdobj.e[ref - 1]
     if gauge == 'length':
         dip = transition_dipole(tdobj, ref, states + 1, picture_change=picture_change)
@@ -1374,6 +1378,7 @@ def oscillator_strength(tdobj, ref=1, state=None, gauge='length', picture_change
         return strength
 
 
+NTTDA._dipole_integrals = staticmethod(_dipole_integrals)
 NTTDA.transition_dipole = transition_dipole
 NTTDA.transition_velocity_dipole = transition_velocity_dipole
 NTTDA.oscillator_strength = oscillator_strength

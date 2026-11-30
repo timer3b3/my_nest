@@ -14,10 +14,14 @@
 
 """Average-occupation SCF with a high-spin reported energy.
 
-Importing this module registers ``average_occ()`` on molecular PySCF ROKS
-and SymAdaptedROKS objects.
+Importing this module registers ``average_occ()`` on molecular PySCF ROKS,
+SymAdaptedROKS and periodic ROKS/KROKS objects.
 """
 
 from .aocscf import AverageOccupationROKS, SymAdaptedAverageOccupationROKS, average_occ
+from .pbc import KAverageOccupationROKS, PBCAverageOccupationROKS
 
-__all__ = ['AverageOccupationROKS', 'SymAdaptedAverageOccupationROKS', 'average_occ']
+__all__ = [
+    'AverageOccupationROKS', 'SymAdaptedAverageOccupationROKS',
+    'PBCAverageOccupationROKS', 'KAverageOccupationROKS', 'average_occ',
+]
