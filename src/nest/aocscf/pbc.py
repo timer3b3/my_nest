@@ -142,10 +142,8 @@ def _gamma_real_density(dm, points):
     return dm
 
 
-def _high_spin_energy_and_summary(mf):
-    if mf.mo_coeff is None or mf.mo_occ is None:
-        raise RuntimeError('Run periodic SCF before evaluating the high-spin energy')
-    _occupation_array(mf, mf.mo_occ)
+def _high_spin_reference(mf):
+    """Polarized reference on the same orbitals, grid and exchange backend."""
     old_cls, new_cls = (
         (KAverageOccupationROKS, dft.kroks.KROKS) if _is_kmf(mf) else (PBCAverageOccupationROKS, dft.roks.ROKS)
     )
@@ -155,7 +153,19 @@ def _high_spin_energy_and_summary(mf):
         # The single-k UKS HF-only grid path returns an extra k axis.
         # ROHF evaluates the same polarized energy directly from J and K.
         reference = reference.to_hf()
+    if not _is_kmf(mf) and mf.converged and mf._eri is None:
+        # Keep the direct FFT exchange zero mode used to optimize these
+        # orbitals, even if available memory has changed since the SCF.
+        reference._is_mem_enough = lambda: False
     reference.scf_summary = mf.scf_summary.copy()
+    return reference
+
+
+def _high_spin_energy_and_summary(mf):
+    if mf.mo_coeff is None or mf.mo_occ is None:
+        raise RuntimeError('Run periodic SCF before evaluating the high-spin energy')
+    _occupation_array(mf, mf.mo_occ)
+    reference = _high_spin_reference(mf)
     dm = reference.make_rdm1(mf.mo_coeff, mf.mo_occ)
     points = mf.kpts if _is_kmf(mf) else mf.kpt
     dm = _gamma_real_density(dm, points)
@@ -237,10 +247,6 @@ def _newton_unavailable(mf, *args, **kwargs):
     raise NotImplementedError('Periodic AOCSCF needs a validated shared-orbital Hessian before enabling Newton/SGM')
 
 
-def _gradient_unavailable(mf, *args, **kwargs):
-    raise NotImplementedError('Periodic high-spin AOCSCF nuclear gradients have not been implemented')
-
-
 def _x2c_unavailable(mf, *args, **kwargs):
     raise NotImplementedError('Periodic AOCSCF with sfx2c1e/X2C has not been validated')
 
@@ -313,7 +319,13 @@ class _PeriodicAverageOccupation:
 
     gen_response = gen_response
     newton = _newton_unavailable
-    nuc_grad_method = Gradients = _gradient_unavailable
+
+    def nuc_grad_method(self):
+        """Return the fixed-lattice nuclear gradient driver for the reported e_tot."""
+        from nest.grad.pbc_aocscf import Gradients
+        return Gradients(self)
+
+    Gradients = nuc_grad_method
     sfx2c1e = x2c1e = x2c = _x2c_unavailable
     multigrid_numint = _multigrid_unavailable
     smearing = _smearing_unavailable

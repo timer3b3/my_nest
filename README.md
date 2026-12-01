@@ -39,7 +39,11 @@ Noncollinear TDDFT         Noncollinear SF-TDDFT      Noncollinear Tensor TDA
   equal-weight multi-k KROKS for neutral cells, with integer 2/1/0 occupations.
   The orbitals minimize the spin-averaged energy, stored as `e_avg_occ`; `e_tot` reports the high-spin energy on those
   orbitals. Includes average-potential bands and q=0 density response, with FFTDF,
-  GDF and MDF backends. Periodic Newton/SGM, standalone AOCSCF gradients, smearing,
+  GDF and MDF backends. For full-rank orbitals on matching FFTDF and uniform XC
+  meshes, `mf.nuc_grad_method().kernel()` returns the fixed-lattice nuclear
+  gradient of `e_tot` in Ha/Bohr per input cell. The gradient supports Coulomb
+  and GTH potentials, HF, LDA, GGA, kinetic-energy-density meta-GGA and hybrid
+  functionals including range-separated exchange. Periodic Newton/SGM, smearing,
   irreducible k-point symmetry, X2C and multigrid are not supported.
   Gamma-point calculations use real densities; general nonzero k points support
   complex orbitals and density probes.

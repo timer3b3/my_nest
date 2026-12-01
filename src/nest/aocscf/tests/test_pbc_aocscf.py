@@ -329,9 +329,8 @@ def test_primitive_supercell_same_density(xc):
 
 
 def test_unsupported_configurations(converged_mf):
-    for method in ['newton', 'nuc_grad_method', 'Gradients']:
-        with pytest.raises(NotImplementedError):
-            getattr(converged_mf, method)()
+    with pytest.raises(NotImplementedError):
+        converged_mf.newton()
     cell = make_cell(2)
     cell.dimension = 0
     with pytest.raises(NotImplementedError, match='three-dimensional'):
