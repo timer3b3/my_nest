@@ -361,7 +361,6 @@ def gen_rohf_response_sfu(mf, mo_coeff=None, mo_occ=None, hermi=0, max_memory=No
     if mo_occ is None:
         mo_occ = mf.mo_occ
 
-    mol = mf.mol
     if log is None:
         log = logger.new_logger(mf)
 

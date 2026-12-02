@@ -10,10 +10,10 @@ from pyscf.pbc import df, tools
 from pyscf.pbc.df import ft_ao
 from pyscf.pbc.dft.gen_grid import UniformGrids
 from pyscf.pbc.dft.numint import eval_ao
-from pyscf.pbc.grad.rhf import grad_nuc
 from pyscf.pbc.gto import pseudo
 
 from nest.aocscf.pbc import PBCAverageOccupationROKS
+from nest.grad.pbc_ewald import ewald_nuc_grad
 from nest.nttda.get_ab import _assemble_a
 from nest.nttda.nttda import _exchange_terms
 from nest.nttda.pbc import _check_reference
@@ -308,7 +308,7 @@ class Gradients:
                 u, dp, dh = d.nuclear_direction(atom, axis)
                 r, e = d.direction(u, x, dp, dh)
                 result[row, axis] = e - r @ z
-        self.de_reference = result[..., 0] + grad_nuc(d.cell)[atoms]
+        self.de_reference = result[..., 0] + ewald_nuc_grad(d.cell)[atoms]
         self.de_excitation = result[..., 1]
         self.de = self.de_reference + self.de_excitation
         return self.de

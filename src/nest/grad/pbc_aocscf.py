@@ -17,11 +17,11 @@ from pyscf.pbc.df import ft_ao
 from pyscf.pbc.dft.gen_grid import UniformGrids
 from pyscf.pbc.dft.numint import KNumInt
 from pyscf.pbc.gto import pseudo
-from pyscf.pbc.gto.ewald_methods import ewald_nuc_grad
 from pyscf.pbc.lib.kpts_helper import is_zero
 from scipy.sparse.linalg import LinearOperator, gmres
 
 from nest.aocscf import pbc
+from nest.grad.pbc_ewald import ewald_nuc_grad
 from nest.nttda.nttda import _exchange_terms
 
 

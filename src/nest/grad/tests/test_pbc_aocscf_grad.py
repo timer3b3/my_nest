@@ -124,6 +124,22 @@ def test_all_cartesian_components(mode):
     np.testing.assert_allclose(grad, finite, rtol=0, atol=3e-6)
 
 
+def test_ewald_nuclear_gradient():
+    from nest.grad.pbc_ewald import ewald_nuc_grad
+
+    cell = gto.M(a=8*np.eye(3), unit='Bohr', atom=H4, basis='gth-szv', pseudo='gth-pade',
+                 mesh=[15]*3, precision=1e-10, verbose=0)
+    coords = cell.atom_coords()
+    step = 1e-5
+    grad = ewald_nuc_grad(cell)
+    for atom, axis in np.ndindex(grad.shape):
+        delta = np.zeros_like(coords)
+        delta[atom, axis] = step
+        minus, plus = [cell.set_geom_(coords + sign*delta, unit='Bohr', inplace=False).energy_nuc()
+                       for sign in (-1, 1)]
+        np.testing.assert_allclose(grad[atom, axis], (plus-minus)/(2*step), atol=1e-8, rtol=0)
+
+
 def test_boundaries(monkeypatch):
     mf = reference(H4, 'PBE', 'gamma')
     driver = mf.Gradients()
