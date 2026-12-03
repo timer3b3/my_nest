@@ -1,0 +1,487 @@
+--- a/Modules/input_parameters.f90
++++ b/Modules/input_parameters.f90
+@@ -341,6 +341,8 @@
+         REAL(DP):: tot_charge = 0.0_DP
+         !! total system charge
+ 
++        LOGICAL :: aocscf=.FALSE., aoc_hold_weights=.FALSE.
++        REAL(DP) :: aoc_magnetization=0.0_DP
+         REAL(DP) :: tot_magnetization = -10000.0_DP
+         !! majority - minority spin. A value = -10000 means unspecified
+ 
+@@ -703,7 +705,7 @@
+              constrained_magnetization, B_field, fixed_magnetization,         &
+              sic, sic_epsilon, force_pairing, sic_alpha,                      &
+              pol_type, sic_gamma, sic_energy, sci_vb, sci_cb,                 &
+-             tot_charge, tot_magnetization, one_atom_occupations,             &
++             tot_charge, tot_magnetization, aocscf, aoc_magnetization, one_atom_occupations,             &
+              vdw_corr, london, london_s6, london_rcut, london_c6, london_rvdw,&
+              dftd3_version, dftd3_threebody,                                  &
+              ts_vdw, ts_vdw_isolated, ts_vdw_econv_thr,                       &
+--- a/Modules/read_namelists.f90
++++ b/Modules/read_namelists.f90
+@@ -168,6 +168,8 @@
+        nbnd   = 0
+        nbnd_cond = 0
+        tot_charge = 0.0_DP
++       aocscf=.false.
++       aoc_magnetization=0.0_dp
+        tot_magnetization = -10000
+        ecutwfc = 0.0_DP
+        ecutrho = 0.0_DP
+@@ -943,6 +945,8 @@
+        CALL mp_bcast( ntyp,              ionode_id, intra_image_comm )
+        CALL mp_bcast( nbnd,              ionode_id, intra_image_comm )
+        CALL mp_bcast( tot_charge,        ionode_id, intra_image_comm )
++       CALL mp_bcast( aocscf, ionode_id, intra_image_comm )
++       CALL mp_bcast( aoc_magnetization, ionode_id, intra_image_comm )
+        CALL mp_bcast( tot_magnetization, ionode_id, intra_image_comm )
+        CALL mp_bcast( ecutwfc,           ionode_id, intra_image_comm )
+        CALL mp_bcast( ecutrho,           ionode_id, intra_image_comm )
+--- a/PW/src/weights.f90
++++ b/PW/src/weights.f90
+@@ -14,6 +14,7 @@
+   !
+   USE kinds,                ONLY : DP
+   USE ener,                 ONLY : demet, ef, ef_up, ef_dw, ef_cond
++  USE input_parameters, ONLY : aocscf
+   USE fixed_occ,            ONLY : f_inp, tfixed_occ
+   USE klist,                ONLY : ltetra, lgauss, degauss, ngauss, nks, &
+                                    nkstot, wk, xk, nelec, nelup, neldw, &
+@@ -40,6 +41,10 @@
+   REAL(DP),ALLOCATABLE :: et_col(:,:)
+   !
+   demet = 0.D0
++  IF (aocscf) THEN
++     CALL nest_weights()
++     RETURN
++  END IF
+   !
+   IF ( tfixed_occ .OR. ltetra ) THEN
+      !
+@@ -202,6 +207,7 @@
+   !
+   USE kinds,                ONLY : DP
+   USE ener,                 ONLY : demet, ef, ef_up, ef_dw, ef_cond
++  USE input_parameters, ONLY : aocscf
+   USE fixed_occ,            ONLY : f_inp, tfixed_occ
+   USE klist,                ONLY : ltetra, lgauss, degauss, ngauss, nks, &
+                                    nkstot, wk, xk, nelec, nelup, neldw,  &
+@@ -226,6 +232,10 @@
+   REAL(DP),ALLOCATABLE :: et_col(:,:)
+   !
+   demet = 0.D0
++  IF (aocscf) THEN
++     CALL nest_weights()
++     RETURN
++  END IF
+   !
+   IF ( tfixed_occ .OR. ltetra ) THEN
+      !
+--- a/PW/src/sum_band.f90
++++ b/PW/src/sum_band.f90
+@@ -13,6 +13,7 @@
+   !! Also computes the occupations and the sum of occupied eigenvalues.
+   !
+   USE kinds,                ONLY : DP
++  USE input_parameters, ONLY: aoc_hold_weights
+   USE ener,                 ONLY : eband
+   USE control_flags,        ONLY : diago_full_acc, gamma_only, lxdm, tqr, sic
+   USE cell_base,            ONLY : at, bg, omega, tpiba
+@@ -110,7 +111,7 @@
+   ! ... for DMFT skip weights in the first iteration since they were loaded from file
+   ! ... and are manipulated elsewhere
+   !
+-  IF (.NOT. ( dmft .AND. .NOT. dmft_updated) ) THEN
++  IF (.NOT.aoc_hold_weights .AND. .NOT. ( dmft .AND. .NOT. dmft_updated) ) THEN
+      CALL weights ( )
+   ENDIF
+   !
+--- a/PW/src/run_pwscf.f90
++++ b/PW/src/run_pwscf.f90
+@@ -43,6 +43,7 @@
+   USE upf_params,           ONLY : lmaxx
+   USE upf_utils,            ONLY : matches
+   USE cell_base,            ONLY : fix_volume, fix_area
++  USE input_parameters, ONLY: aocscf
+   USE control_flags,        ONLY : conv_elec, gamma_only, ethr, lscf, treinit_gvecs
+   USE control_flags,        ONLY : conv_ions, istep, nstep, restart, lmd, lbfgs,&
+                                    lensemb, lforce, tstress
+@@ -140,6 +141,7 @@
+   CALL check_stop_init()
+   !
+   CALL setup()
++  IF (aocscf) CALL nest_check_input()
+   !
+   CALL qmmm_update_positions()
+   !
+@@ -353,6 +355,7 @@
+   IF ( lensemb ) CALL beef_energies( )
+   CALL punch( 'all' )
+   !
++  IF (aocscf) CALL nest_report()
+   CALL qmmm_shutdown()
+   !
+   RETURN
+--- a/PW/CMakeLists.txt
++++ b/PW/CMakeLists.txt
+@@ -247,6 +247,8 @@
+    src/wfcinit.f90 
+    src/write_ns.f90 
+    src/wsweight.f90 
++   src/mesh.f90
++   src/aoc_pw.f90
+    src/weights.f90 
+    src/ortho_wfc.f90 
+    src/wannier_init.f90 
+@@ -314,6 +316,23 @@
+ endif()
+ 
+ ###########################################################
++if(QE_ENABLE_LIBXC)
++    set_property(SOURCE src/aoc_pw.f90 APPEND PROPERTY COMPILE_DEFINITIONS __LIBXC)
++    target_include_directories(qe_pw PRIVATE ${LIBXC_INCLUDE_DIR_F03})
++endif()
++
++# Native finite-band NT-TDA postprocessor (Libxc C API).
++option(QE_ENABLE_NEST "Build the NEST NT-TDA postprocessor" OFF)
++if(QE_ENABLE_NEST)
++    find_path(NEST_XC_INCLUDE xc.h REQUIRED)
++    find_library(NEST_XC_LIBRARY NAMES xc REQUIRED)
++    qe_add_executable(nttda ../PP/src/cube.f90 src/spin_blocks.f90 src/properties.f90 src/wannier.f90 src/davidson.f90 src/pw_response.f90 src/response.f90 src/nttda_main.f90 src/spin_xc.c)
++    target_include_directories(nttda PRIVATE ${NEST_XC_INCLUDE})
++    target_link_libraries(nttda PRIVATE qe_pw qe_modules qe_fftx qe_xclib qe_upflib qe_xml qe_lax qe_lapack qe_mpi_fortran ${NEST_XC_LIBRARY})
++    set_target_properties(nttda PROPERTIES OUTPUT_NAME nttda.x)
++    qe_install_targets(nttda)
++endif()
++
+ # pw.x
+ ###########################################################
+ set(src_pw_x src/pwscf.f90)
+--- a/PW/src/Makefile
++++ b/PW/src/Makefile
+@@ -260,6 +260,8 @@
+ wfcinit.o \
+ write_ns.o \
+ wsweight.o \
++mesh.o \
++aoc_pw.o \
+ weights.o \
+ ortho_wfc.o \
+ wannier_init.o \
+@@ -309,4 +311,6 @@
+ clean :
+ 	- /bin/rm -f *.x *.o *.a *~ *_tmp.f90 *.d *.mod *.i *.L
+ 
++aoc_pw.o: mesh.o exx_base.o
++
+ include make.depend
+--- a/PW/src/exx_base.f90
++++ b/PW/src/exx_base.f90
+@@ -93,6 +93,7 @@
+   REAL(DP) :: yukawa = 0._dp
+   !! Yukawa method
+   !
++  LOGICAL :: nest_rsh_driver = .FALSE.
+   REAL(DP) :: erfc_scrlen = 0._dp
+   !! erfc screening
+   !
+@@ -745,7 +746,42 @@
+   END SUBROUTINE exx_set_symm
+   !
+   !-----------------------------------------------------------------------
+-  SUBROUTINE g2_convolution( ngm, g, xk, xkq, fac )
++  LOGICAL FUNCTION nest_cam()
++    USE xc_lib, ONLY: xclib_get_id, xclib_dft_is_libxc
++    nest_cam = nest_rsh_driver .AND. xclib_dft_is_libxc('GGA','CORR') .AND. xclib_get_id('GGA','CORR')==433
++  END FUNCTION
++
++  SUBROUTINE g2_convolution(ngm,g,xk,xkq,fac)
++    USE cell_base, ONLY: tpiba2
++    INTEGER, INTENT(IN) :: ngm
++    REAL(DP), INTENT(IN) :: g(3,ngm),xk(3),xkq(3)
++    REAL(DP), INTENT(INOUT) :: fac(ngm)
++    REAL(DP), ALLOCATABLE :: full(:)
++    CALL convolution_component(ngm,g,xk,xkq,fac,erfc_scrlen)
++    IF (nest_cam()) THEN
++       ! The caller multiplies by the long-range fraction 0.65.
++       ! CAM-B3LYP = 0.65 full - 0.46 short range, omega=0.33 bohr^-1.
++       ALLOCATE(full(ngm))
++       CALL convolution_component(ngm,g,xk,xkq,full,0._dp)
++       fac=full-(0.46_dp/0.65_dp)*fac
++       ! Both component calls used the already combined divergence at q=0.
++       WHERE (SUM((g+SPREAD(xk-xkq,2,ngm))**2,DIM=1)*tpiba2<=eps_qdiv)
++          fac=fac-(0.46_dp/0.65_dp)*exxdiv
++       END WHERE
++    ENDIF
++  END SUBROUTINE
++
++  REAL(DP) FUNCTION exx_divergence()
++    REAL(DP) :: sr
++    sr=divergence_component(erfc_scrlen)
++    IF (nest_cam()) THEN
++       exx_divergence=divergence_component(0._dp)-(0.46_dp/0.65_dp)*sr
++    ELSE
++       exx_divergence=sr
++    ENDIF
++  END FUNCTION
++
++  SUBROUTINE convolution_component( ngm, g, xk, xkq, fac, sr )
+     !-----------------------------------------------------------------------
+     !! This routine calculates the 1/|r-r'| part of the exact exchange
+     !! expression in reciprocal space (the G^-2 factor).
+@@ -758,6 +794,7 @@
+     IMPLICIT NONE
+     !
+     INTEGER,  INTENT(IN) :: ngm
++    REAL(DP), INTENT(IN) :: sr
+     !! Number of G vectors
+     REAL(DP), INTENT(IN) :: g(3,ngm)
+     !! Cartesian components of G vectors
+@@ -839,8 +876,8 @@
+          !
+       ELSEIF (qq > eps_qdiv) THEN
+          !
+-         IF ( erfc_scrlen > 0  ) THEN
+-            fac(ig) = e2*fpi/qq*(1._DP-EXP(-qq/4._DP/erfc_scrlen**2)) * grid_factor_track(ig)
++         IF ( sr > 0  ) THEN
++            fac(ig) = e2*fpi/qq*(1._DP-EXP(-qq/4._DP/sr**2)) * grid_factor_track(ig)
+          ELSEIF( erf_scrlen > 0 ) THEN
+             fac(ig) = e2*fpi/qq*(EXP(-qq/4._DP/erf_scrlen**2)) * grid_factor_track(ig)
+          ELSE
+@@ -854,19 +891,19 @@
+          IF (yukawa>0._DP .AND. .NOT.x_gamma_extrapolation) fac(ig) = fac(ig) + &
+                                                             e2*fpi/( qq + yukawa )
+          !
+-         IF (erfc_scrlen>0._DP .AND. .NOT.x_gamma_extrapolation) fac(ig) = fac(ig) + &
+-                                                                  e2*pi/(erfc_scrlen**2)
++         IF (sr>0._DP .AND. .NOT.x_gamma_extrapolation) fac(ig) = fac(ig) + &
++                                                                  e2*pi/(sr**2)
+          !
+       ENDIF
+       !
+     ENDDO
+ !$omp end parallel do
+     !
+-  END SUBROUTINE g2_convolution
++  END SUBROUTINE convolution_component
+   !
+   !
+   !-----------------------------------------------------------------------
+-  FUNCTION exx_divergence()
++  FUNCTION divergence_component(sr)
+      !-----------------------------------------------------------------------
+      !
+      USE constants,      ONLY : fpi, e2, pi
+@@ -878,7 +915,8 @@
+      !
+      IMPLICIT NONE
+      !
+-     REAL(DP) :: exx_divergence
++     REAL(DP), INTENT(IN) :: sr
++     REAL(DP) :: divergence_component
+      !
+      ! ... local variables
+      !
+@@ -895,7 +933,7 @@
+      alpha  = 10._dp / gcutw
+      !
+      IF ( .NOT. use_regularization ) THEN
+-        exx_divergence = 0._dp
++        divergence_component = 0._dp
+         RETURN
+      ENDIF
+      !
+@@ -931,9 +969,9 @@
+                  !
+                  IF (.NOT.on_double_grid) THEN
+                     IF ( qq > 1.d-8 ) THEN
+-                       IF ( erfc_scrlen > 0 ) THEN
++                       IF ( sr > 0 ) THEN
+                           div = div + EXP( -alpha * qq) / qq * &
+-                                (1._dp-EXP(-qq*tpiba2/4.d0/erfc_scrlen**2)) * grid_factor
++                                (1._dp-EXP(-qq*tpiba2/4.d0/sr**2)) * grid_factor
+                        ELSEIF ( erf_scrlen >0 ) THEN
+                           div = div + EXP( -alpha * qq) / qq * &
+                                 (EXP(-qq*tpiba2/4.d0/erf_scrlen**2)) * grid_factor
+@@ -960,8 +998,8 @@
+      IF ( .NOT. x_gamma_extrapolation ) THEN
+         IF ( yukawa > 0._dp) THEN
+            div = div + tpiba2/yukawa
+-        ELSEIF( erfc_scrlen > 0._dp ) THEN
+-           div = div + tpiba2/4.d0/erfc_scrlen**2
++        ELSEIF( sr > 0._dp ) THEN
++           div = div + tpiba2/4.d0/sr**2
+         ELSE
+            div = div - alpha
+         ENDIF
+@@ -978,8 +1016,8 @@
+      DO iq = 0, nqq
+         q_ = dq * (iq+0.5d0)
+         qq = q_ * q_
+-        IF ( erfc_scrlen > 0 ) THEN
+-           aa = aa  -EXP( -alpha * qq) * EXP(-qq/4.d0/erfc_scrlen**2)*dq
++        IF ( sr > 0 ) THEN
++           aa = aa  -EXP( -alpha * qq) * EXP(-qq/4.d0/sr**2)*dq
+         ELSEIF ( erf_scrlen > 0 ) THEN
+            aa = 0._dp
+         ELSE
+@@ -992,13 +1030,13 @@
+      IF ( erf_scrlen > 0) aa = 1._dp/SQRT((alpha+1._dp/4.d0/erf_scrlen**2)*0.25d0*fpi)
+      div = div - e2*omega * aa
+      !
+-     exx_divergence = div * nqs
++     divergence_component = div * nqs
+      !
+      CALL stop_clock( 'exx_div' )
+      !
+      RETURN
+      !
+-  END FUNCTION exx_divergence
++  END FUNCTION divergence_component
+   !
+   !
+ END MODULE exx_base
+--- a/PW/src/diag_direct.f90
++++ b/PW/src/diag_direct.f90
+@@ -148,6 +148,8 @@
+     !
+     USE kinds,            ONLY : DP
+     USE control_flags,    ONLY : gamma_only
++    USE input_parameters, ONLY : aocscf
++    USE mp_bands,         ONLY : nproc_bgrp, nbgrp
+     USE realus,           ONLY : real_space
+     USE noncollin_module, ONLY : noncolin
+     USE uspp,             ONLY : okvan
+@@ -178,7 +180,7 @@
+     IF ( lda_plus_u ) CALL errore('diag_direct_check_compat', &
+        'DFT+U not supported in full-band diagonalization', 1)
+     !
+-    IF ( exx_is_active() ) CALL errore('diag_direct_check_compat', &
++    IF ( exx_is_active() .AND. .NOT.(aocscf .AND. nproc_bgrp==1 .AND. nbgrp==1)) CALL errore('diag_direct_check_compat', &
+        'Exact exchange/hybrid functionals not supported in full-band diagonalization', 1)
+     !
+     IF ( lelfield ) CALL errore('diag_direct_check_compat', &
+@@ -410,6 +412,8 @@
+     USE mp,            ONLY : mp_sum, mp_max
+     USE control_flags, ONLY : use_para_diag
+     !
++    USE input_parameters, ONLY : aocscf
++    USE mp_bands, ONLY : nproc_bgrp, nbgrp
+     IMPLICIT NONE
+     !
+     ! ... I/O variables
+@@ -442,6 +446,29 @@
+     COMPLEX(DP), ALLOCATABLE :: evc_global(:,:)
+     !! Global eigenvectors (ngk_g, nbnd) returned by direct_diag_k
+     !
++    ! The serial AOC reference uses the same h_psi as the response and EXX.
++    ! Probe one column at a time so QE's projector work arrays fit nbnd.
++    IF (aocscf .AND. nproc_bgrp==1 .AND. nbgrp==1) THEN
++       BLOCK
++          COMPLEX(dp),ALLOCATABLE :: probe(:,:),action(:,:),matrix(:,:),work(:)
++          REAL(dp),ALLOCATABLE :: eigenvalues(:),rwork(:)
++          INTEGER :: column, info
++          ALLOCATE(probe(npwx,1),action(npwx,1),matrix(npw,npw),work(64*npw),eigenvalues(npw),rwork(3*npw))
++          DO column=1,npw
++             probe=0
++             probe(column,1)=1
++             CALL h_psi(npwx,npw,1,probe,action)
++             matrix(:,column)=action(:npw,1)
++          END DO
++          CALL zheev('V','U',npw,matrix,npw,eigenvalues,work,SIZE(work),rwork,info)
++          IF(info/=0) CALL errore('AOC direct','diagonalization failed',ABS(info))
++          evc=0
++          evc(:npw,:nbnd)=matrix(:,:nbnd)
++          et_k=eigenvalues(:nbnd)
++          notconv=0
++       END BLOCK
++       RETURN
++    END IF
+     CALL start_clock('diag_direct')
+     !
+     ! Setup global G-vector mapping for this k-point
+--- a/PW/src/electrons.f90
++++ b/PW/src/electrons.f90
+@@ -12,6 +12,9 @@
+   !! General self-consistency loop, also for hybrid functionals.  
+   !! For non-hybrid functionals it just calls \(\texttt{electron_scf}\).
+   !
++  USE input_parameters,     ONLY : aocscf
++  USE mp_images,            ONLY : intra_image_comm
++  USE mp,                   ONLY : mp_max
+   USE kinds,                ONLY : DP
+   USE check_stop,           ONLY : check_stop_now, stopped_by_user
+   USE io_global,            ONLY : stdout, ionode
+@@ -68,6 +71,9 @@
+   !
+   REAL(DP) :: tr2_min
+   !! estimated error on energy coming from diagonalization
++  REAL(DP), ALLOCATABLE :: previous_density(:)
++  REAL(DP) :: density_change
++  LOGICAL :: density_converged, exchange_converged
+   REAL(DP) :: tr2_final
+   !! final threshold for exx minimization 
+   !! when using adaptive thresholds.
+@@ -177,7 +183,15 @@
+      ! ... Self-consistency loop. For hybrid functionals the exchange potential
+      ! ... is calculated with the orbitals at previous step (none at first step)
+      !
++     ! At force-level tolerances dexx can round to zero before the orbitals settle.
++     IF (aocscf .AND. tr2_final < 1.e-15_dp) previous_density = rho%of_r(:,1)
+      CALL electrons_scf ( printout, exxen )
++     density_converged = .TRUE.
++     IF (ALLOCATED(previous_density)) THEN
++        density_change = MAXVAL(ABS(previous_density-rho%of_r(:,1)))
++        CALL mp_max(density_change,intra_image_comm)
++        density_converged = density_change < 1.e-13_dp
++     END IF
+      !
+      IF ( .NOT. xclib_dft_is('hybrid') ) RETURN
+      !
+@@ -302,7 +316,14 @@
+         hwf_energy = hwf_energy + exxen + 0.5D0*fock2 - fock1 ! [LP]
+         exxen = 0.5D0*fock2 
+         !
+-        IF ( dexx < tr2_final ) THEN
++        exchange_converged = dexx < tr2_final
++        IF ( ALLOCATED(previous_density) ) THEN
++           ! dexx subtracts nearly identical Fock energies. At sub-ulp targets
++           ! retain the independent density test and use the subtraction floor.
++           exchange_converged = dexx < MAX(tr2_final, 4*EPSILON(dexx)*MAX(ABS(fock0),ABS(fock1),ABS(fock2)))
++           WRITE(stdout,'(5x,a,es12.4)') 'AOC exchange outer max density change = ', density_change
++        END IF
++        IF ( exchange_converged .AND. density_converged ) THEN
+            WRITE( stdout, 9066 ) '!!', etot, hwf_energy
+         ELSE
+            WRITE( stdout, 9066 ) '  ', etot, hwf_energy
+@@ -320,7 +341,7 @@
+            WRITE( stdout, 9064 ) 0.5D0*fock2
+         ENDIF
+         !
+-        IF ( dexx < tr2_final ) THEN
++        IF ( exchange_converged .AND. density_converged ) THEN
+            IF ( do_makov_payne ) CALL makov_payne( etot, tau, &
+                 rho%of_r(:,1), rho%of_g(:,1), strf, vloc, gamma_only,&
+                 etot_in_hartree = .false., output_in_hartree = .false., &
+@@ -341,7 +362,7 @@
+         WRITE(stdout,'(5x,"Calculation (EXX) stopped after iteration #", &
+                         & i6)') iter
+         conv_elec=.FALSE.
+-        IF(iter.ge.nexxiter) conv_elec=.TRUE. ! it will print ace and wfc files for restart
++        IF(iter.ge.nexxiter .AND. .NOT.aocscf) conv_elec=.TRUE. ! it will print ace and wfc files for restart
+         CALL seqopn (iunres, 'restart_e', 'formatted', exst)
+         WRITE (iunres, *) iter, tr2, dexx
+         WRITE (iunres, *) exxen, fock0, fock1, fock2
+--- a/Modules/qexsd_copy.f90
++++ b/Modules/qexsd_copy.f90
+@@ -391,7 +391,8 @@
+        nq3 = dft_obj%hybrid%qpoint_grid%nqx3
+        ecutfock = dft_obj%hybrid%ecutfock
+        exx_fraction = dft_obj%hybrid%exx_fraction
+-       screening_parameter = dft_obj%hybrid%screening_parameter
++       screening_parameter = 0._dp
++       IF (dft_obj%hybrid%screening_parameter_ispresent) screening_parameter = dft_obj%hybrid%screening_parameter
+        exxdiv_treatment = dft_obj%hybrid%exxdiv_treatment
+        x_gamma_extrapolation = dft_obj%hybrid%x_gamma_extrapolation
+        ecutvcut = dft_obj%hybrid%ecutvcut

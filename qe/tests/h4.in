@@ -1,0 +1,22 @@
+&CONTROL
+ calculation='scf', prefix='h4', pseudo_dir='../pseudo', outdir='./scratch',
+ verbosity='high', disk_io='low'
+/
+&SYSTEM
+ ibrav=1, celldm(1)=8, nat=4, ntyp=1, nspin=1, nbnd=9,
+ occupations='fixed', aocscf=.true., aoc_magnetization=2, input_dft='PBE', ecutwfc=60, ecutrho=240,
+ nosym=.true., noinv=.true.
+/
+&ELECTRONS
+ conv_thr=1.0d-12, diago_full_acc=.true., startingwfc='random', mixing_beta=0.4
+/
+ATOMIC_SPECIES
+H 1.00794 H.gth-pbe.UPF
+ATOMIC_POSITIONS bohr
+H 0.2 0.3 0.4
+H 1.6 0.4 0.3
+H 0.6 2.0 0.5
+H 2.2 2.4 0.8
+K_POINTS crystal
+1
+0 0 0 1

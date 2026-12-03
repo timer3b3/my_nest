@@ -1,0 +1,22 @@
+num_wann=9
+num_bands=9
+num_iter=0
+use_bloch_phases=true
+write_u_matrices=true
+mp_grid=1 1 1
+begin unit_cell_cart
+bohr
+8 0 0
+0 8 0
+0 0 8
+end unit_cell_cart
+begin atoms_cart
+bohr
+H 0.2 0.3 0.4
+H 1.6 0.4 0.3
+H 0.6 2.0 0.5
+H 2.2 2.4 0.8
+end atoms_cart
+begin kpoints
+0 0 0
+end kpoints
